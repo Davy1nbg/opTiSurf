@@ -1,14 +1,16 @@
 import json # Wird aktuell nicht direkt in dieser Datei verwendet
 import urllib.request # Wird aktuell nicht direkt in dieser Datei verwendet
 from packaging.version import parse as parse_version # Wird aktuell nicht direkt hier verwendet
+import random
 
 from PyQt6.QtCore import QThread, QObject, pyqtSignal, QUrl, Qt, QSettings
-from PyQt6.QtGui import QAction, QDesktopServices # QIcon ggf. importieren, wenn du Icons für Aktionen setzt
+from PyQt6.QtGui import QAction, QDesktopServices
 from PyQt6.QtWidgets import (
     QMainWindow, QLineEdit, QVBoxLayout, QHBoxLayout,
-    QPushButton, QWidget, QMenu, QMessageBox, QInputDialog, QDialog
+    QPushButton, QWidget, QMenu, QMessageBox, QInputDialog, QDialog, QLabel,
+    QDockWidget, QTreeWidget, QTreeWidgetItem
 )
-from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile # Bleibt für Browser-Funktionen
+from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
 # Eigene Modul-Imports
@@ -17,11 +19,13 @@ from bookmark_manager import BookmarkManager
 from settings_dialog import SettingsDialog
 from bookmark_widgets import BookmarkManagerDialog, UNSORTED_FOLDER_NAME
 from history_manager import HistoryManager
-from history_widgets import HistoryDialog # Annahme: HistoryDialog ist hier definiert oder wird importiert
+from history_widgets import HistoryDialog
 from config import (
     START_PAGE_SETTING_KEY, DEFAULT_START_PAGE,
     HISTORY_DURATION_SETTING_KEY, HISTORY_DURATION_OPTIONS, DEFAULT_HISTORY_DURATION_DAYS
 )
+from focus_tools import PomodoroTimer
+from task_list_manager import TaskListManager
 
 # Globale Konstante für die Anwendung
 CURRENT_APP_VERSION = "0.5.0" # Beispiel: Aktualisiere dies bei jedem Release
@@ -43,12 +47,27 @@ class MainWindow(QMainWindow):
 
         self.bookmark_manager = BookmarkManager()
         self.history_manager = HistoryManager()
+        self.task_list_manager = TaskListManager()
         self.browser = QWebEngineView()
+        self.pomodoro_timer = PomodoroTimer(self)
+        self.motivational_quotes = {
+            "focus": [
+                "Super gemacht! Zeit für eine 5-minütige Pause, um neue Energie zu tanken.",
+                "Starke Leistung! Gönn dir eine kurze Auszeit.",
+                "Der Fokus war stark in dir. Jetzt ist Zeit für eine Pause.",
+            ],
+            "break": [
+                "Pause vorbei! Bereit für den nächsten Fokus-Sprint?",
+                "Die Akkus sind wieder voll. Auf in die nächste Runde!",
+                "Los geht's! Der nächste Task wartet schon.",
+            ]
+        }
 
     def _setup_ui_components(self):
         """Erstellt und arrangiert die Haupt-UI-Komponenten."""
         self._create_menu_bar()
         self._create_navigation_bar()
+        self._create_task_list_dock()
         self._setup_main_layout()
 
     def _connect_signals(self):
@@ -57,6 +76,18 @@ class MainWindow(QMainWindow):
             self.bookmark_manager.bookmarks_changed.connect(self._update_bookmarks_menu)
         if hasattr(self, 'history_manager'): # Signal für History-Dialog
              self.history_manager.history_changed.connect(self._handle_history_changed_for_dialogs)
+
+        self.task_list_manager.tasks_changed.connect(self.populate_task_list)
+        self.task_list_manager.categories_changed.connect(self.populate_task_list)
+        self.add_task_button.clicked.connect(self.add_task)
+        self.add_category_button.clicked.connect(self.add_category)
+        self.task_tree.itemChanged.connect(self.task_item_changed)
+
+        self.pomodoro_timer.time_updated.connect(self.update_pomodoro_display)
+        self.pomodoro_timer.phase_finished.connect(self.pomodoro_phase_finished)
+        self.pomodoro_start_button.clicked.connect(self.pomodoro_timer.start)
+        self.pomodoro_pause_button.clicked.connect(self.pomodoro_timer.pause)
+        self.pomodoro_reset_button.clicked.connect(self.pomodoro_timer.reset)
 
         self.address_bar.returnPressed.connect(self.navigate_to_url)
         self.back_button.clicked.connect(self.browser.back)
@@ -82,8 +113,9 @@ class MainWindow(QMainWindow):
             self.history_manager.cleanup_old_history_entries(days_to_keep)
         
         self._update_bookmarks_menu()
+        self.populate_task_list()
 
-        self.resize(1024, 768)
+        self.resize(1280, 768)
         self.show()
 
         # self.perform_update_check(on_startup=True) # Update-Check kann hier aktiviert werden
@@ -123,6 +155,26 @@ class MainWindow(QMainWindow):
         check_for_updates_action.triggered.connect(lambda: self.perform_update_check(on_startup=False))
         help_menu.addAction(check_for_updates_action)
 
+    def _create_task_list_dock(self):
+        self.task_list_dock = QDockWidget("Prio-Taskliste", self)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.task_list_dock)
+
+        dock_widget = QWidget()
+        self.task_list_dock.setWidget(dock_widget)
+        dock_layout = QVBoxLayout(dock_widget)
+
+        self.task_tree = QTreeWidget()
+        self.task_tree.setHeaderLabels(["Aufgabe", "Erledigt"])
+        self.task_tree.setColumnWidth(0, 200)
+        dock_layout.addWidget(self.task_tree)
+
+        button_layout = QHBoxLayout()
+        self.add_task_button = QPushButton("Neue Aufgabe")
+        self.add_category_button = QPushButton("Neue Kategorie")
+        button_layout.addWidget(self.add_task_button)
+        button_layout.addWidget(self.add_category_button)
+        dock_layout.addLayout(button_layout)
+
     def _create_navigation_bar(self):
         """Erstellt die UI-Elemente der Navigationsleiste."""
         self.navigation_bar_layout = QHBoxLayout()
@@ -142,6 +194,16 @@ class MainWindow(QMainWindow):
         self.navigation_bar_layout.addWidget(self.reload_button)
         self.navigation_bar_layout.addWidget(self.stop_button)
         self.navigation_bar_layout.addWidget(self.address_bar)
+
+        # Pomodoro Timer UI
+        self.pomodoro_display = QLabel("25:00")
+        self.pomodoro_start_button = QPushButton("Start")
+        self.pomodoro_pause_button = QPushButton("Pause")
+        self.pomodoro_reset_button = QPushButton("Reset")
+        self.navigation_bar_layout.addWidget(self.pomodoro_display)
+        self.navigation_bar_layout.addWidget(self.pomodoro_start_button)
+        self.navigation_bar_layout.addWidget(self.pomodoro_pause_button)
+        self.navigation_bar_layout.addWidget(self.pomodoro_reset_button)
         
     def _setup_main_layout(self):
         """Setzt das zentrale Widget und das Hauptlayout der Anwendung."""
@@ -413,3 +475,51 @@ class MainWindow(QMainWindow):
         else:
             self.back_button.setEnabled(False)
             self.forward_button.setEnabled(False)
+
+    def populate_task_list(self):
+        self.task_tree.clear()
+        categories = self.task_list_manager.get_all_categories()
+        for category_name in categories:
+            category_item = QTreeWidgetItem(self.task_tree, [category_name])
+            tasks = self.task_list_manager.get_tasks_by_category(category_name)
+            for i, task in enumerate(tasks):
+                task_item = QTreeWidgetItem(category_item, [task["text"]])
+                task_item.setFlags(task_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                task_item.setCheckState(0, Qt.CheckState.Checked if task["is_done"] else Qt.CheckState.Unchecked)
+                # Store index for later retrieval
+                task_item.setData(0, Qt.ItemDataRole.UserRole, self.task_list_manager.tasks.index(task))
+
+    def add_task(self):
+        categories = self.task_list_manager.get_all_categories()
+        category, ok = QInputDialog.getItem(self, "Neue Aufgabe", "Kategorie auswählen:", categories, 0, False)
+        if ok and category:
+            text, ok = QInputDialog.getText(self, "Neue Aufgabe", "Aufgabentext:")
+            if ok and text:
+                self.task_list_manager.add_task(text, category)
+
+    def add_category(self):
+        text, ok = QInputDialog.getText(self, "Neue Kategorie", "Kategoriename:")
+        if ok and text:
+            self.task_list_manager.add_category(text)
+
+    def task_item_changed(self, item, column):
+        if column == 0:
+            index = item.data(0, Qt.ItemDataRole.UserRole)
+            if index is not None:
+                is_done = item.checkState(0) == Qt.CheckState.Checked
+                # Prevent recursive signals
+                if self.task_list_manager.tasks[index]["is_done"] != is_done:
+                    self.task_list_manager.toggle_task_done(index)
+
+    def update_pomodoro_display(self, remaining_seconds):
+        minutes = remaining_seconds // 60
+        seconds = remaining_seconds % 60
+        self.pomodoro_display.setText(f"{minutes:02d}:{seconds:02d}")
+
+    def pomodoro_phase_finished(self, phase_name, next_phase_name):
+        if phase_name == "focus":
+            quote = random.choice(self.motivational_quotes["focus"])
+        else:
+            quote = random.choice(self.motivational_quotes["break"])
+
+        QMessageBox.information(self, f"{phase_name.replace('_', ' ').title()} beendet", quote)
